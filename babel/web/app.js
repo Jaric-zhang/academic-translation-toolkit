@@ -42,6 +42,8 @@ const conversationList = document.querySelector("#conversation-list");
 const conversationSearchInput = document.querySelector("#conversation-search-input");
 const managerConversationList = document.querySelector("#manager-conversation-list");
 const conversationManager = document.querySelector("#conversation-manager");
+const importConversationsButton = document.querySelector("#import-conversations-button");
+const importConversationsInput = document.querySelector("#import-conversations-input");
 const renameConversationDialog = document.querySelector("#rename-conversation-dialog");
 const renameConversationInput = document.querySelector("#rename-conversation-input");
 const folderNameDialog = document.querySelector("#folder-name-dialog");
@@ -79,6 +81,7 @@ const sidebarCollapsedStorageKey = "foreign-translator-sidebar-collapsed-v1";
 const translationPreferencesStorageKey = "foreign-translator-preferences-v1";
 if (typeof actionMenu.showPopover !== "function") actionMenu.hidden = true;
 let activeConfig = null;
+let connectionNeedsValidation = false;
 let suggestedApiUrl = "";
 let credentialTargetChanged = false;
 let pendingChatFile = null;
@@ -195,10 +198,12 @@ function saveConversations() {
 }
 
 function exportConversations() {
+  const folderIds = new Set(folders.map((folder) => folder.id));
   const backup = {
-    format: "babel-conversations-v1",
+    format: "babel-backup-v2",
     exportedAt: new Date().toISOString(),
-    conversations,
+    conversations: conversations.map((conversation) => sanitizeBackupConversation(conversation, folderIds)),
+    folders: folders.map(sanitizeBackupFolder),
   };
   const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" }));
   const link = document.createElement("a");
@@ -206,7 +211,7 @@ function exportConversations() {
   link.download = `babel-conversations-${new Date().toISOString().slice(0, 10)}.json`;
   link.click();
   URL.revokeObjectURL(url);
-  showActionFeedback("对话备份已导出。文件包含对话正文，请妥善保管。", 3500);
+  showActionFeedback("对话和分类已导出，不含模型密钥。备份文件包含聊天内容，请妥善保管。", 4500);
 }
 
 function saveFolders() {
@@ -218,6 +223,178 @@ function saveFolders() {
     showActionFeedback("分类暂时无法保存，请检查浏览器存储空间。");
     return false;
   }
+}
+
+function sanitizeBackupFolder(folder) {
+  if (!folder || typeof folder !== "object" || typeof folder.id !== "string" || !folder.id ||
+      typeof folder.name !== "string") {
+    throw new Error("备份里的分类信息不完整，未导入任何数据。");
+  }
+  return {
+    id: folder.id,
+    name: folder.name,
+    collapsed: Boolean(folder.collapsed),
+    createdAt: typeof folder.createdAt === "string" ? folder.createdAt : new Date().toISOString(),
+  };
+}
+
+function sanitizeBackupConversation(conversation, folderIds) {
+  if (!conversation || typeof conversation !== "object" || typeof conversation.id !== "string" ||
+      !conversation.id || !Array.isArray(conversation.turns)) {
+    throw new Error("备份里的对话信息不完整，未导入任何数据。");
+  }
+  return {
+    id: conversation.id,
+    title: typeof conversation.title === "string" ? conversation.title : "新对话",
+    titleEdited: Boolean(conversation.titleEdited),
+    folderId: typeof conversation.folderId === "string" && folderIds.has(conversation.folderId)
+      ? conversation.folderId : null,
+    createdAt: typeof conversation.createdAt === "string" ? conversation.createdAt : new Date().toISOString(),
+    updatedAt: typeof conversation.updatedAt === "string" ? conversation.updatedAt : new Date().toISOString(),
+    turns: conversation.turns.map((turn) => {
+      if (!turn || typeof turn !== "object" || typeof turn.userText !== "string" ||
+          typeof turn.assistantText !== "string") {
+        throw new Error("备份里有无法读取的消息，未导入任何数据。");
+      }
+      return {
+        id: typeof turn.id === "string" && turn.id ? turn.id : createId(),
+        userText: turn.userText,
+        modelUserContent: typeof turn.modelUserContent === "string" ? turn.modelUserContent : turn.userText,
+        attachmentName: typeof turn.attachmentName === "string" ? turn.attachmentName : "",
+        attachmentContext: typeof turn.attachmentContext === "string" ? turn.attachmentContext : "",
+        assistantText: turn.assistantText,
+        sources: Array.isArray(turn.sources)
+          ? turn.sources.filter((source) => source && typeof source === "object" &&
+            typeof source.title === "string" && typeof source.url === "string")
+            .map((source) => ({ title: source.title, url: source.url }))
+          : [],
+        searched: Boolean(turn.searched),
+        createdAt: typeof turn.createdAt === "string" ? turn.createdAt : new Date().toISOString(),
+      };
+    }),
+  };
+}
+
+function mergeConversationBackup(backup) {
+  if (!backup || typeof backup !== "object" ||
+      !["babel-conversations-v1", "babel-backup-v2"].includes(backup.format) ||
+      !Array.isArray(backup.conversations)) {
+    throw new Error("这不是可识别的 Babel 对话备份。");
+  }
+  const rawFolders = backup.format === "babel-backup-v2" ? backup.folders : [];
+  if (!Array.isArray(rawFolders)) throw new Error("备份里的分类列表无法读取。");
+
+  const existingFolderIds = new Set(folders.map((folder) => folder.id));
+  const folderById = new Map(folders.map((folder) => [folder.id, folder]));
+  const folderIdByName = new Map(folders.map((folder) => [folder.name.toLocaleLowerCase(), folder.id]));
+  const importedFolderIds = new Set();
+  const importedFolderIdMap = new Map();
+  let folderConflicts = 0;
+  for (const rawFolder of rawFolders) {
+    const folder = sanitizeBackupFolder(rawFolder);
+    if (importedFolderIds.has(folder.id)) throw new Error("备份里有重复的分类编号，请先检查备份文件。");
+    importedFolderIds.add(folder.id);
+    const matchingId = folderById.has(folder.id) ? folder.id : folderIdByName.get(folder.name.toLocaleLowerCase());
+    const targetId = matchingId || folder.id;
+    if (matchingId && existingFolderIds.has(matchingId)) folderConflicts += 1;
+    folderIdByName.delete(folderById.get(targetId)?.name.toLocaleLowerCase());
+    const mergedFolder = { ...folder, id: targetId };
+    folderById.set(targetId, mergedFolder);
+    folderIdByName.set(mergedFolder.name.toLocaleLowerCase(), targetId);
+    importedFolderIdMap.set(folder.id, targetId);
+  }
+
+  const nextFolderIds = new Set(folderById.keys());
+  const conversationById = new Map(conversations.map((conversation) => [conversation.id, conversation]));
+  const existingConversationIds = new Set(conversationById.keys());
+  const importedConversationIds = new Set();
+  let conversationConflicts = 0;
+  for (const rawConversation of backup.conversations) {
+    if (!rawConversation || typeof rawConversation.id !== "string" || !rawConversation.id) {
+      throw new Error("备份里有无法识别的对话，未导入任何数据。");
+    }
+    if (importedConversationIds.has(rawConversation.id)) {
+      throw new Error("备份里有重复的对话编号，请先检查备份文件。");
+    }
+    importedConversationIds.add(rawConversation.id);
+    const sourceFolderIds = new Set([...nextFolderIds, ...importedFolderIdMap.keys()]);
+    const conversation = sanitizeBackupConversation(rawConversation, sourceFolderIds);
+    if (conversation.folderId && importedFolderIdMap.has(conversation.folderId)) {
+      conversation.folderId = importedFolderIdMap.get(conversation.folderId);
+    }
+    if (conversation.folderId && !nextFolderIds.has(conversation.folderId)) conversation.folderId = null;
+    if (existingConversationIds.has(conversation.id)) conversationConflicts += 1;
+    conversationById.set(conversation.id, conversation);
+  }
+
+  const mergedConversations = [...conversationById.values()]
+    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  return {
+    folders: [...folderById.values()],
+    conversations: mergedConversations,
+    importedFolders: rawFolders.length,
+    importedConversations: backup.conversations.length,
+    folderConflicts,
+    conversationConflicts,
+  };
+}
+
+function restoreStorageValue(key, value) {
+  if (value === null) localStorage.removeItem(key);
+  else localStorage.setItem(key, value);
+}
+
+async function importConversationBackup(file) {
+  let backup;
+  try {
+    backup = JSON.parse(await file.text());
+  } catch {
+    throw new Error("无法读取备份文件。请选择 Babel 导出的 JSON 文件。");
+  }
+  const merged = mergeConversationBackup(backup);
+  const conflictNote = merged.conversationConflicts || merged.folderConflicts
+    ? `其中有 ${merged.conversationConflicts} 条对话、${merged.folderConflicts} 个分类与本机记录重叠，重叠内容将由备份覆盖。`
+    : "";
+  const confirmation = [
+    `将合并 ${merged.importedConversations} 条对话和 ${merged.importedFolders} 个分类。`,
+    conflictNote,
+    "合并后无法一键撤销。建议先导出当前数据。是否继续？",
+  ].filter(Boolean).join("\n");
+  if (!window.confirm(confirmation)) return;
+
+  let previousConversations;
+  let previousFolders;
+  try {
+    previousConversations = localStorage.getItem(conversationsStorageKey);
+    previousFolders = localStorage.getItem(foldersStorageKey);
+  } catch {
+    throw new Error("无法读取当前的本机记录，备份没有导入。");
+  }
+  try {
+    localStorage.setItem(foldersStorageKey, JSON.stringify(merged.folders));
+    localStorage.setItem(conversationsStorageKey, JSON.stringify(merged.conversations));
+  } catch {
+    try {
+      restoreStorageValue(foldersStorageKey, previousFolders);
+      restoreStorageValue(conversationsStorageKey, previousConversations);
+    } catch {
+      // Keep the import error visible even if the browser also blocks rollback.
+    }
+    throw new Error("浏览器空间不足，备份没有导入。请先导出或清理空间后重试。");
+  }
+
+  folders = merged.folders;
+  conversations = merged.conversations;
+  if (activeConversationId) {
+    const activeConversation = conversations.find((conversation) => conversation.id === activeConversationId);
+    if (activeConversation) {
+      conversationTurns = activeConversation.turns;
+      renderConversation();
+    }
+  }
+  renderConversationLists();
+  updateContextNote();
+  showActionFeedback(`备份已合并，新增或更新 ${merged.importedConversations} 条对话、${merged.importedFolders} 个分类。`, 5000);
 }
 
 function titleFromMessage(message) {
@@ -995,13 +1172,13 @@ function currentConfigFromForm() {
   };
 }
 
-function setConnectionLabel(config) {
+function setConnectionLabel(config, statusText = config ? "已连接" : "等待连接") {
   document.querySelector("#account-provider").textContent = config ? config.provider : "尚未连接";
   document.querySelector("#account-model").textContent = config ? config.model : "连接你的模型";
   const state = document.querySelector("#connection-state");
-  state.classList.toggle("is-connected", Boolean(config));
+  state.classList.toggle("is-connected", Boolean(config) && statusText === "已连接");
   state.classList.toggle("is-error", false);
-  state.lastElementChild.textContent = config ? "已连接" : "等待连接";
+  state.lastElementChild.textContent = statusText;
   syncThinkingEffortSupport();
   webSearchToggle.disabled = !canUseWebSearch(config);
   const searchRequirement = document.querySelector("#search-requirement");
@@ -1123,39 +1300,17 @@ async function restoreRememberedConfig() {
 
   selectProvider(saved.provider);
   document.querySelector("#model").value = saved.model;
-  document.querySelector("#api-key").value = saved.api_key;
+  document.querySelector("#api-key").value = "";
   protocolInput.value = saved.protocol === "anthropic" ? "anthropic" : "openai";
   apiUrlInput.value = saved.api_url;
   rememberInput.checked = true;
   syncProviderSettings();
-  rememberStatus.textContent = "正在恢复本机登录…";
-  rememberStatus.hidden = false;
-  connectButton.disabled = true;
-  clearSavedLoginButton.disabled = true;
-  connectButton.querySelector(".button-label").textContent = "正在恢复登录…";
-  try {
-    const response = await fetch("/api/connect", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(saved),
-      cache: "no-store",
-    });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(result.error || "无法恢复此前的连接。");
-    activeConfig = saved;
-    document.querySelector("#api-key").value = "";
-    setConnectionLabel(activeConfig);
-    syncProviderSettings();
-    rememberStatus.hidden = true;
-    showWorkspace();
-  } catch (error) {
-    rememberStatus.hidden = true;
-    showConnectError(`本机保存的连接暂不可用。${error instanceof Error ? error.message : "请检查模型信息。"}`);
-  } finally {
-    clearSavedLoginButton.disabled = false;
-    connectButton.disabled = false;
-    connectButton.querySelector(".button-label").textContent = "连接并进入工作区";
-  }
+  activeConfig = saved;
+  connectionNeedsValidation = true;
+  setConnectionLabel(activeConfig, "本机已保存，待验证");
+  rememberStatus.hidden = true;
+  showWorkspace();
+  showActionFeedback("已恢复本机保存的模型设置。发送消息时会验证连接。", 5000);
 }
 
 function showChatError(message) {
@@ -1409,6 +1564,10 @@ async function sendChatMessage() {
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(result.error || "请求失败，请稍后重试。");
+    if (connectionNeedsValidation) {
+      connectionNeedsValidation = false;
+      setConnectionLabel(activeConfig);
+    }
     const turn = {
       id: turnId,
       userText: visibleMessage,
@@ -1430,7 +1589,10 @@ async function sendChatMessage() {
     if (error instanceof DOMException && error.name === "AbortError") {
       showActionFeedback("已停止等待回复。服务商可能仍继续处理并计费。", 5000);
     } else {
-      showChatError(error instanceof Error ? error.message : "生成失败，请重试。");
+      const messageText = error instanceof Error ? error.message : "生成失败，请重试。";
+      showChatError(connectionNeedsValidation
+        ? `${messageText} 本机保存的连接尚未通过验证，请在设置中重新检查。`
+        : messageText);
     }
     chatInput.value = message;
     chatInput.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1483,6 +1645,18 @@ document.querySelector("#all-conversations-button").addEventListener("click", ()
   conversationManager.showModal();
 });
 document.querySelector("#export-conversations-button").addEventListener("click", exportConversations);
+importConversationsButton.addEventListener("click", () => importConversationsInput.click());
+importConversationsInput.addEventListener("change", async () => {
+  const file = importConversationsInput.files?.[0];
+  if (!file) return;
+  try {
+    await importConversationBackup(file);
+  } catch (error) {
+    showActionFeedback(error instanceof Error ? error.message : "备份导入失败。", 6000);
+  } finally {
+    importConversationsInput.value = "";
+  }
+});
 document.querySelector("#close-conversation-manager").addEventListener("click", () => conversationManager.close());
 conversationList.addEventListener("click", handleConversationAction);
 managerConversationList.addEventListener("click", handleConversationAction);
@@ -1717,6 +1891,7 @@ configForm.addEventListener("submit", async (event) => {
       return showConnectError("浏览器无法保存登录信息。请取消勾选“在本机记住登录”后继续。");
     }
     activeConfig = config;
+    connectionNeedsValidation = false;
     credentialTargetChanged = false;
     apiKeyInput.value = "";
     apiKeyInput.type = "password";
