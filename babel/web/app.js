@@ -227,7 +227,7 @@ function saveFolders() {
 
 function sanitizeBackupFolder(folder) {
   if (!folder || typeof folder !== "object" || typeof folder.id !== "string" || !folder.id ||
-      typeof folder.name !== "string") {
+      typeof folder.name !== "string" || !folder.name.trim()) {
     throw new Error("备份里的分类信息不完整，未导入任何数据。");
   }
   return {
@@ -1310,6 +1310,7 @@ async function restoreRememberedConfig() {
   setConnectionLabel(activeConfig, "本机已保存，待验证");
   rememberStatus.hidden = true;
   showWorkspace();
+  updateSendState();
   showActionFeedback("已恢复本机保存的模型设置。发送消息时会验证连接。", 5000);
 }
 
